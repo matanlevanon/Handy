@@ -39,10 +39,30 @@ mod chunked;
 mod job;
 mod live;
 pub mod policy;
+pub mod routing;
 
 pub use job::ChunkControl;
 
 const STREAM_PERF_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Language routing's decision for one dictation.
+enum Routed {
+    /// The selected model, in the main language.
+    Main,
+    /// The second model, by its id.
+    Second(String),
+}
+
+/// Whether `error` is an explicit user cancel of the transcription.
+fn is_cancel(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<EngineError>(),
+        Some(EngineError::Cancelled)
+    )
+}
+
+/// The least speech the detector gets before routing trusts it: 0.5 s.
+const ROUTING_MIN_SPEECH_SAMPLES: usize = 8_000;
 
 pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
@@ -278,10 +298,35 @@ pub struct TranscriptionManager {
     /// Handy's spoken-language detector, loaded in this process on first
     /// use and unloaded with the model.
     language_detector: Arc<LanguageDetector>,
+    /// True for the second manager of language routing: it keeps its model
+    /// loaded beside the selected one and stays out of the UI's model state.
+    is_second: bool,
+    /// Language routing's second manager (its own engine and worker). `None`
+    /// on the second manager itself.
+    second: Option<Arc<TranscriptionManager>>,
+    /// Set once language routing has asked for the detector's download.
+    detector_download_requested: Arc<AtomicBool>,
 }
 
 impl TranscriptionManager {
     pub fn new(app_handle: &AppHandle, model_manager: Arc<ModelManager>) -> Result<Self> {
+        Self::new_inner(app_handle, model_manager, false)
+    }
+
+    fn new_inner(
+        app_handle: &AppHandle,
+        model_manager: Arc<ModelManager>,
+        is_second: bool,
+    ) -> Result<Self> {
+        let second = if is_second {
+            None
+        } else {
+            Some(Arc::new(Self::new_inner(
+                app_handle,
+                model_manager.clone(),
+                true,
+            )?))
+        };
         let manager = Self {
             engine: EngineSupervisor::new(!transcribe_gpu_disabled_for_host()),
             model_manager,
@@ -299,6 +344,9 @@ impl TranscriptionManager {
             active_stream_worker: Arc::new(AtomicU64::new(0)),
             job_active: Arc::new(AtomicBool::new(false)),
             language_detector: Arc::new(LanguageDetector::default()),
+            is_second,
+            second,
+            detector_download_requested: Arc::new(AtomicBool::new(false)),
         };
 
         // Start the idle watcher
@@ -375,6 +423,20 @@ impl TranscriptionManager {
         Ok(manager)
     }
 
+    /// The UI follows the selected model only: the second manager's loads
+    /// and unloads are logged, not shown.
+    fn emit_model_state(&self, event: ModelStateEvent) -> tauri::Result<()> {
+        if self.is_second {
+            debug!(
+                "Second model {}: {:?}",
+                event.event_type,
+                event.model_id.as_deref().unwrap_or("none")
+            );
+            return Ok(());
+        }
+        self.app_handle.emit("model-state-changed", event)
+    }
+
     pub fn is_model_loaded(&self) -> bool {
         // A transcribe-cpp model stays loaded while it is busy, so a batch
         // run or stream in progress never reads as "unloaded".
@@ -414,15 +476,12 @@ impl TranscriptionManager {
             "Transcription model '{}' is no longer loaded: {}",
             model_id, error
         );
-        let _ = self.app_handle.emit(
-            "model-state-changed",
-            ModelStateEvent {
-                event_type: "unloaded".to_string(),
-                model_id: None,
-                model_name: None,
-                error: Some(error.to_string()),
-            },
-        );
+        let _ = self.emit_model_state(ModelStateEvent {
+            event_type: "unloaded".to_string(),
+            model_id: None,
+            model_name: None,
+            error: Some(error.to_string()),
+        });
     }
 
     /// Atomically check whether a model load is in progress and, if not, mark
@@ -466,6 +525,9 @@ impl TranscriptionManager {
     /// its load is queued behind this unload, so the unload can never affect
     /// it. Only the worker's exit is left to wait for.
     fn begin_unload(&self) -> Unloading {
+        if let Some(second) = &self.second {
+            second.request_unload();
+        }
         let unloading = self.engine.unload();
         self.language_detector.unload();
         {
@@ -474,15 +536,12 @@ impl TranscriptionManager {
         }
 
         // Emit unloaded event
-        let _ = self.app_handle.emit(
-            "model-state-changed",
-            ModelStateEvent {
-                event_type: "unloaded".to_string(),
-                model_id: None,
-                model_name: None,
-                error: None,
-            },
-        );
+        let _ = self.emit_model_state(ModelStateEvent {
+            event_type: "unloaded".to_string(),
+            model_id: None,
+            model_name: None,
+            error: None,
+        });
         unloading
     }
 
@@ -534,29 +593,23 @@ impl TranscriptionManager {
         debug!("Starting to load model: {}", model_id);
 
         // Emit loading started event
-        let _ = self.app_handle.emit(
-            "model-state-changed",
-            ModelStateEvent {
-                event_type: "loading_started".to_string(),
-                model_id: Some(model_id.to_string()),
-                model_name: None,
-                error: None,
-            },
-        );
+        let _ = self.emit_model_state(ModelStateEvent {
+            event_type: "loading_started".to_string(),
+            model_id: Some(model_id.to_string()),
+            model_name: None,
+            error: None,
+        });
 
         let model_info = match self.model_manager.get_model_info(model_id) {
             Some(model_info) => model_info,
             None => {
                 let error_msg = format!("Model not found: {}", model_id);
-                let _ = self.app_handle.emit(
-                    "model-state-changed",
-                    ModelStateEvent {
-                        event_type: "loading_failed".to_string(),
-                        model_id: Some(model_id.to_string()),
-                        model_name: None,
-                        error: Some(error_msg.clone()),
-                    },
-                );
+                let _ = self.emit_model_state(ModelStateEvent {
+                    event_type: "loading_failed".to_string(),
+                    model_id: Some(model_id.to_string()),
+                    model_name: None,
+                    error: Some(error_msg.clone()),
+                });
                 return Err(anyhow::anyhow!(error_msg));
             }
         };
@@ -564,15 +617,12 @@ impl TranscriptionManager {
         // Every failure after loading starts must emit a terminal event so the
         // frontend can never remain in its loading state.
         let emit_loading_failed = |error_msg: &str| {
-            let _ = self.app_handle.emit(
-                "model-state-changed",
-                ModelStateEvent {
-                    event_type: "loading_failed".to_string(),
-                    model_id: Some(model_id.to_string()),
-                    model_name: Some(model_info.name.clone()),
-                    error: Some(error_msg.to_string()),
-                },
-            );
+            let _ = self.emit_model_state(ModelStateEvent {
+                event_type: "loading_failed".to_string(),
+                model_id: Some(model_id.to_string()),
+                model_name: Some(model_info.name.clone()),
+                error: Some(error_msg.to_string()),
+            });
         };
 
         if !model_info.is_downloaded {
@@ -668,15 +718,12 @@ impl TranscriptionManager {
         self.touch_activity();
 
         // Emit loading completed event
-        let _ = self.app_handle.emit(
-            "model-state-changed",
-            ModelStateEvent {
-                event_type: "loading_completed".to_string(),
-                model_id: Some(model_id.to_string()),
-                model_name: Some(model_info.name.clone()),
-                error: None,
-            },
-        );
+        let _ = self.emit_model_state(ModelStateEvent {
+            event_type: "loading_completed".to_string(),
+            model_id: Some(model_id.to_string()),
+            model_name: Some(model_info.name.clone()),
+            error: None,
+        });
         // Only this code: the source's other notices aren't about the model.
         for source in [NoticeSource::Dictation, NoticeSource::Model] {
             for code in [NoticeCode::ModelLoadFailed, NoticeCode::NoModelSelected] {
@@ -697,6 +744,7 @@ impl TranscriptionManager {
     /// loading, and returns whether it did. Only a dictation sets
     /// `raise_notice`: file jobs and Settings report their own failures.
     pub fn initiate_model_load(&self, raise_notice: bool) -> bool {
+        self.prepare_routing();
         let mut is_loading = self.is_loading.lock().unwrap();
         if *is_loading {
             return false;
@@ -965,6 +1013,9 @@ impl TranscriptionManager {
     /// worker for it.
     pub fn cancel_transcription(&self) {
         self.engine.cancel();
+        if let Some(second) = &self.second {
+            second.engine.cancel();
+        }
     }
 
     /// Emit a working-phase event to the streaming overlay (spinner + label).
@@ -978,6 +1029,155 @@ impl TranscriptionManager {
 
     /// Transcribe a whole clip in batch: a re-transcribed history entry, or
     /// a file from the CLI.
+    /// The second model language routing uses now, if routing is on and it
+    /// is downloaded.
+    fn routing_model(&self, settings: &AppSettings) -> Option<String> {
+        if !settings.language_routing_enabled || self.second.is_none() {
+            return None;
+        }
+        routing::second_model(
+            &settings.language_routing_model,
+            crate::settings::ROUTING_MODEL_PREFERENCE,
+            |id| {
+                self.model_manager
+                    .get_model_info(id)
+                    .is_some_and(|m| m.is_downloaded)
+            },
+        )
+    }
+
+    /// Gets language routing ready before a dictation: starts the second
+    /// model's load and, once, the language detector's download. Never
+    /// blocks.
+    fn prepare_routing(&self) {
+        let settings = get_settings(&self.app_handle);
+        let Some(model_id) = self.routing_model(&settings) else {
+            return;
+        };
+        if self.model_manager.language_detector_path().is_none()
+            && !self
+                .detector_download_requested
+                .swap(true, Ordering::SeqCst)
+        {
+            info!("Language routing: downloading the language detector");
+            let model_manager = self.model_manager.clone();
+            let requested = self.detector_download_requested.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = model_manager.download_language_detector().await {
+                    warn!("Language routing: detector download failed: {e:#}");
+                    requested.store(false, Ordering::SeqCst);
+                }
+            });
+        }
+        let Some(second) = self.second.clone() else {
+            return;
+        };
+        if second.get_current_model().as_deref() == Some(model_id.as_str())
+            && second.is_model_loaded()
+        {
+            second.touch_activity();
+            return;
+        }
+        let Some(guard) = second.try_start_loading() else {
+            return;
+        };
+        thread::spawn(move || {
+            if let Err(e) = second.load_model(&model_id) {
+                warn!("Language routing: could not load {model_id}: {e:#}");
+            }
+            drop(guard);
+        });
+    }
+
+    /// Where `samples` go, or `None` when language routing is off or not
+    /// ready (no second model). Runs Handy's detector over the start of the
+    /// speech, limited to the two routing languages.
+    fn route(&self, settings: &AppSettings, samples: &[f32]) -> Option<Routed> {
+        let model_id = self.routing_model(settings)?;
+        let main_language = settings.language_routing_main_language.as_str();
+        let second_language = settings.language_routing_second_language.as_str();
+        let (Some(main_label), Some(second_label)) = (
+            crate::language_detection::detector_label_for(main_language),
+            crate::language_detection::detector_label_for(second_language),
+        ) else {
+            warn!(
+                "Language routing: the detector can't tell {main_language} from {second_language}; routing is off"
+            );
+            return None;
+        };
+        let Some(path) = self.model_manager.language_detector_path() else {
+            info!("Language routing: the detector isn't downloaded yet; using the selected model");
+            self.prepare_routing();
+            return Some(Routed::Main);
+        };
+        let speech = self.detection_speech(settings, samples);
+        if speech.len() < ROUTING_MIN_SPEECH_SAMPLES {
+            info!(
+                "Language routing: {:.2} s of speech is too short to identify; using the selected model",
+                speech.len() as f32 / 16_000.0
+            );
+            return Some(Routed::Main);
+        }
+        let identified = match self.language_detector.identify(
+            &path,
+            &speech,
+            &[main_label.clone(), second_label.clone()],
+        ) {
+            Ok(identified) => identified,
+            Err(e) => {
+                warn!("Language routing: detection failed ({e:#}); using the selected model");
+                return Some(Routed::Main);
+            }
+        };
+        let route = routing::choose(
+            &identified.candidates,
+            &second_label,
+            settings.language_routing_min_confidence,
+        );
+        let scores = identified
+            .candidates
+            .iter()
+            .map(|(label, p)| format!("{label} {:.1}%", p * 100.0))
+            .collect::<Vec<_>>()
+            .join(", ");
+        info!(
+            "Language routing: {} ({scores}; {:.2} s of speech, {} ms)",
+            match route {
+                routing::Route::Second => format!("{second_language} -> {model_id}"),
+                routing::Route::Main => format!("{main_language} -> selected model"),
+            },
+            speech.len() as f32 / 16_000.0,
+            identified.elapsed.as_millis()
+        );
+        Some(match route {
+            routing::Route::Second => Routed::Second(model_id),
+            routing::Route::Main => Routed::Main,
+        })
+    }
+
+    /// The second manager's half of a routed dictation: make sure
+    /// `model_id` is loaded (waiting out a load in progress), then a batch
+    /// run in `language`.
+    fn transcribe_routed(
+        &self,
+        model_id: &str,
+        samples: Vec<f32>,
+        language: &str,
+        started: Instant,
+    ) -> Result<Transcription> {
+        {
+            let mut is_loading = self.is_loading.lock().unwrap();
+            while *is_loading {
+                is_loading = self.loading_condvar.wait(is_loading).unwrap();
+            }
+        }
+        if self.get_current_model().as_deref() != Some(model_id) || !self.is_model_loaded() {
+            let _guard = self.try_start_loading();
+            self.load_model(model_id)?;
+        }
+        self.complete_with(started, samples, None, Some(language))
+    }
+
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
         Ok(self.complete(Instant::now(), audio, None)?.text)
     }
@@ -987,7 +1187,36 @@ impl TranscriptionManager {
     pub fn transcribe_recording(&self, samples: Vec<f32>) -> Result<Transcription> {
         let started = Instant::now();
         let live = self.finalize_live(samples.len())?;
-        self.complete(started, samples, live)
+        let settings = get_settings(&self.app_handle);
+        let Some(route) = self.route(&settings, &samples) else {
+            return self.complete(started, samples, live);
+        };
+        let main_language = settings.language_routing_main_language.clone();
+        if let Routed::Second(model_id) = route {
+            let second = self
+                .second
+                .as_ref()
+                .expect("a Second route has a second manager");
+            match second.transcribe_routed(
+                &model_id,
+                samples.clone(),
+                &settings.language_routing_second_language,
+                started,
+            ) {
+                Ok(transcription) => return Ok(transcription),
+                Err(e) => {
+                    // A cancel stops here; anything else falls back to the
+                    // selected model.
+                    if is_cancel(&e) {
+                        return Err(e);
+                    }
+                    warn!(
+                        "Language routing: second model failed ({e:#}); using the selected model"
+                    );
+                }
+            }
+        }
+        self.complete_with(started, samples, live, Some(&main_language))
     }
 
     /// The final text of one transcription, from its live result or else a
@@ -997,6 +1226,18 @@ impl TranscriptionManager {
         started: Instant,
         audio: Vec<f32>,
         live: Option<RunOutcome>,
+    ) -> Result<Transcription> {
+        self.complete_with(started, audio, live, None)
+    }
+
+    /// [`complete`](Self::complete), with the language fixed to `forced`
+    /// for a batch run (language routing already decided it).
+    fn complete_with(
+        &self,
+        started: Instant,
+        audio: Vec<f32>,
+        live: Option<RunOutcome>,
+        forced: Option<&str>,
     ) -> Result<Transcription> {
         #[cfg(debug_assertions)]
         if std::env::var("HANDY_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
@@ -1018,7 +1259,7 @@ impl TranscriptionManager {
 
         let outcome = match live {
             Some(outcome) => outcome,
-            None => self.decode_batch(audio)?,
+            None => self.decode_batch(audio, forced)?,
         };
         let settings = get_settings(&self.app_handle);
         let language = outcome
@@ -1061,12 +1302,12 @@ impl TranscriptionManager {
 
     /// Decode a whole clip with the loaded model, loading it first if a load
     /// is under way.
-    fn decode_batch(&self, audio: Vec<f32>) -> Result<RunOutcome> {
+    fn decode_batch(&self, audio: Vec<f32>, forced: Option<&str>) -> Result<RunOutcome> {
         // A cancel from here on (during the model-load wait or chunk planning
         // included) stops every run of this transcription.
         let mark = self.engine.cancel_mark();
         self.touch_activity();
-        let batch = self.batch_context(&audio)?;
+        let batch = self.batch_context_with(&audio, forced)?;
         self.transcribe_cpp(mark, batch, audio)
     }
 
@@ -1074,6 +1315,12 @@ impl TranscriptionManager {
     /// `audio` runs with: the loaded model, the settings, and the language
     /// resolved for it.
     fn batch_context(&self, audio: &[f32]) -> Result<BatchContext> {
+        self.batch_context_with(audio, None)
+    }
+
+    /// [`batch_context`](Self::batch_context) with the language fixed to
+    /// `forced` instead of planned from the settings.
+    fn batch_context_with(&self, audio: &[f32], forced: Option<&str>) -> Result<BatchContext> {
         {
             let mut is_loading = self.is_loading.lock().unwrap();
             while *is_loading {
@@ -1092,7 +1339,13 @@ impl TranscriptionManager {
         let active_model = self
             .get_current_model()
             .unwrap_or_else(|| settings.selected_model.clone());
-        let plan = self.language_plan(&settings, &active_model, &info);
+        let plan = match forced {
+            Some(language) => Plan::Fixed {
+                language: language.to_string(),
+                source: LanguageSource::Selected,
+            },
+            None => self.language_plan(&settings, &active_model, &info),
+        };
         let setup = self.setup_for(&info, &settings, &plan, audio);
         Ok(BatchContext {
             info,

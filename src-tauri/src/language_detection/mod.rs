@@ -49,6 +49,11 @@ pub fn plan_for(settings: &AppSettings, model: Option<&ModelInfo>, streaming: bo
     )
 }
 
+/// The detector's label for `code` (`he` → `iw`), if it can identify it.
+pub fn detector_label_for(code: &str) -> Option<String> {
+    policy::detector_label(detector_labels(), code)
+}
+
 /// What the language picker shows for `model`.
 pub fn status_for(
     settings: &AppSettings,

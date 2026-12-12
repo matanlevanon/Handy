@@ -102,6 +102,10 @@ const settingUpdaters: {
     commands.changeSpokenLanguagesSetting(value as string[]),
   update_checks_enabled: (value) =>
     commands.changeUpdateChecksSetting(value as boolean),
+  language_routing_enabled: (value) =>
+    commands.changeLanguageRoutingEnabledSetting(value as boolean),
+  language_routing_model: (value) =>
+    commands.changeLanguageRoutingModelSetting(value as string),
   show_whats_new_on_update: (value) =>
     commands.changeShowWhatsNewOnUpdateSetting(value as boolean),
   whats_new_last_seen_version: (value) =>

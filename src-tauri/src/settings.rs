@@ -572,6 +572,53 @@ pub struct AppSettings {
     /// `overlay_position` (position `none` → style `None`).
     #[serde(default = "default_overlay_style")]
     pub overlay_style: OverlayStyle,
+    /// Language routing: each dictation goes to the selected model or to
+    /// `language_routing_model`, by the language Handy's detector hears.
+    /// Both models stay loaded, so switching languages costs no reload.
+    #[serde(default = "default_language_routing_enabled")]
+    pub language_routing_enabled: bool,
+    /// The second model, for `language_routing_second_language`. Empty picks
+    /// the first downloaded model from [`ROUTING_MODEL_PREFERENCE`].
+    #[serde(default)]
+    pub language_routing_model: String,
+    /// The selected model's language. Every clip not routed to the second
+    /// model is transcribed in it, with no second detection.
+    #[serde(default = "default_language_routing_main_language")]
+    pub language_routing_main_language: String,
+    /// The language the second model handles.
+    #[serde(default = "default_language_routing_second_language")]
+    pub language_routing_second_language: String,
+    /// The detector's minimum probability for the second language. Below it
+    /// the clip goes to the selected model, which also handles that language.
+    #[serde(default = "default_language_routing_min_confidence")]
+    pub language_routing_min_confidence: f32,
+}
+
+/// Second-model candidates, fastest first, used when
+/// `language_routing_model` is empty.
+pub const ROUTING_MODEL_PREFERENCE: &[&str] = &[
+    "parakeet-tdt-0.6b-v2",
+    "parakeet-tdt-0.6b-v3",
+    "parakeet-unified-en-0.6b",
+    "parakeet-ultra",
+    "moonshine-base",
+    "cohere-transcribe-2.0-nano",
+];
+
+fn default_language_routing_enabled() -> bool {
+    true
+}
+
+fn default_language_routing_main_language() -> String {
+    "he".to_string()
+}
+
+fn default_language_routing_second_language() -> String {
+    "en".to_string()
+}
+
+fn default_language_routing_min_confidence() -> f32 {
+    0.75
 }
 
 fn default_model() -> String {
@@ -1076,6 +1123,11 @@ pub fn get_default_settings() -> AppSettings {
         language_detection: LanguageDetectionMode::default(),
         language_detection_window_secs: default_language_detection_window_secs(),
         overlay_style: default_overlay_style(),
+        language_routing_enabled: default_language_routing_enabled(),
+        language_routing_model: String::new(),
+        language_routing_main_language: default_language_routing_main_language(),
+        language_routing_second_language: default_language_routing_second_language(),
+        language_routing_min_confidence: default_language_routing_min_confidence(),
     }
 }
 
@@ -1469,11 +1521,21 @@ fn self_update_possible() -> bool {
 /// `HANDY_DISABLE_UPDATER` is set — e.g. by the Nix package, since self-update
 /// can't work against an immutable /nix/store install — or when this build
 /// cannot install its own update (see `linux_self_update_possible`).
+/// The language-routing fork ships unsigned builds of its own and must not
+/// pull upstream releases over itself.
+const FORK_DISABLES_UPDATES: bool = true;
+
 pub fn update_checks_forced_disabled() -> bool {
     use std::sync::OnceLock;
     static IS_UPDATER_DISABLED: OnceLock<bool> = OnceLock::new();
     *IS_UPDATER_DISABLED
-        .get_or_init(|| utils::env_flag_enabled("HANDY_DISABLE_UPDATER") || !self_update_possible())
+        // This fork never updates itself: an update would install upstream
+        // Handy over it and drop language routing.
+        .get_or_init(|| {
+            FORK_DISABLES_UPDATES
+                || utils::env_flag_enabled("HANDY_DISABLE_UPDATER")
+                || !self_update_possible()
+        })
 }
 
 /// Effective updater state: the user's stored preference, overridden to `false`

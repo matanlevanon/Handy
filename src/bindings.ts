@@ -439,6 +439,26 @@ async changeAppLanguageSetting(language: string) : Promise<Result<null, string>>
     else return { status: "error", error: e  as any };
 }
 },
+async changeLanguageRoutingEnabledSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_language_routing_enabled_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The second model of language routing. An empty id picks the first
+ * downloaded fast model.
+ */
+async changeLanguageRoutingModelSetting(modelId: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_language_routing_model_setting", { modelId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async changeUpdateChecksSetting(enabled: boolean) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("change_update_checks_setting", { enabled }) };
@@ -1176,7 +1196,28 @@ language_detection_window_secs?: number;
  * not gated on this — that follows model capability. Migrated from the old
  * `overlay_position` (position `none` → style `None`).
  */
-overlay_style?: OverlayStyle }
+overlay_style?: OverlayStyle; 
+/**
+ * Language routing: each dictation goes to the selected model or to
+ * `language_routing_model`, by the language Handy's detector hears.
+ */
+language_routing_enabled?: boolean; 
+/**
+ * The second model. Empty picks the first downloaded fast model.
+ */
+language_routing_model?: string; 
+/**
+ * The selected model's language.
+ */
+language_routing_main_language?: string; 
+/**
+ * The language the second model handles.
+ */
+language_routing_second_language?: string; 
+/**
+ * The detector's minimum probability for the second language.
+ */
+language_routing_min_confidence?: number }
 export type AudioDevice = { index: string; name: string; is_default: boolean }
 export type AutoSubmitKey = "enter" | "ctrl_enter" | "cmd_enter"
 export type AutoUnavailableReason = 
