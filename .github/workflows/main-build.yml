@@ -14,6 +14,8 @@ concurrency:
 
 jobs:
   build:
+    # Upstream only: this fork builds Windows with fork-windows.yml, unsigned.
+    if: github.repository == 'cjpais/Handy'
     permissions:
       contents: write
     strategy:

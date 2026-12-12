@@ -471,7 +471,8 @@
         "output": "输出",
         "transcription": "转录",
         "history": "历史",
-        "experimental": "实验性"
+        "experimental": "实验性",
+        "languageRouting": "Language Routing"
       },
       "experimentalToggle": {
         "label": "实验性功能",
@@ -626,6 +627,17 @@
           "simplified": "简体",
           "traditionalTw": "繁体（台湾）",
           "traditionalHk": "繁体（香港）"
+        }
+      },
+      "languageRouting": {
+        "toggle": {
+          "label": "Route by Language",
+          "description": "One shortcut for both languages. Handy hears the start of each dictation and sends {{second}} to the fast model below, everything else to your selected model in {{main}}. Both models stay loaded."
+        },
+        "model": {
+          "title": "Fast Model for {{second}}",
+          "description": "Gets clips the detector is sure are {{second}}. Automatic uses the fastest downloaded Parakeet, Moonshine or Cohere model.",
+          "automatic": "Automatic"
         }
       }
     },

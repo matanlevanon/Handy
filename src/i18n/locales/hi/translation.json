@@ -471,7 +471,8 @@
         "output": "आउटपुट",
         "transcription": "ट्रांसक्रिप्शन",
         "history": "इतिहास",
-        "experimental": "प्रायोगिक"
+        "experimental": "प्रायोगिक",
+        "languageRouting": "Language Routing"
       },
       "experimentalToggle": {
         "label": "प्रायोगिक सुविधाएं",
@@ -626,6 +627,17 @@
           "simplified": "सरलीकृत",
           "traditionalTw": "पारंपरिक (ताइवान)",
           "traditionalHk": "पारंपरिक (हांगकांग)"
+        }
+      },
+      "languageRouting": {
+        "toggle": {
+          "label": "Route by Language",
+          "description": "One shortcut for both languages. Handy hears the start of each dictation and sends {{second}} to the fast model below, everything else to your selected model in {{main}}. Both models stay loaded."
+        },
+        "model": {
+          "title": "Fast Model for {{second}}",
+          "description": "Gets clips the detector is sure are {{second}}. Automatic uses the fastest downloaded Parakeet, Moonshine or Cohere model.",
+          "automatic": "Automatic"
         }
       }
     },
